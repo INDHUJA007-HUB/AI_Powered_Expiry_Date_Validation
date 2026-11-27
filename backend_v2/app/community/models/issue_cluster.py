@@ -33,7 +33,7 @@ class IssueCluster(Base):
     cluster_code: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
     reported_product_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("products.id", ondelete="SET NULL"),
+        ForeignKey("products.products.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
     )

@@ -11,6 +11,7 @@ from app.services.scan_service import ScanService
 from app.services.scan_pipeline_service import ScanPipelineService
 from app.models.scan_session import ScanSession
 from app.models.scan_alert import ScanAlert
+from app.services.shelf_life_prediction_service import predict_inventory_item
 
 router = APIRouter()
 
@@ -225,7 +226,14 @@ def process_queued_scan(ocr_result_id: UUID, image_path: str, barcode: Optional[
             or (result.expiry and result.expiry.expiry_date)
         )
         print(f"[Worker DEBUG] has_dates: {has_dates}")
-        if has_dates:
+        is_timeout = bool(result.ocr and "timed out" in (result.ocr.raw_text or "").lower())
+        if is_timeout:
+            ocr_result.ocr_status = "failed"
+            ocr_result.failure_reason = result.ocr.raw_text or "OCR processing timed out after 25 seconds"
+        elif result.status == "FAILED_QUALITY" and not has_dates:
+            ocr_result.ocr_status = "failed"
+            ocr_result.failure_reason = result.reject_reason or "Quality check failed"
+        elif has_dates:
             ocr_result.ocr_status = "completed"
             ocr_result.failure_reason = result.reject_reason or "Quality issues but dates extracted"
         else:
@@ -267,6 +275,7 @@ def process_queued_scan(ocr_result_id: UUID, image_path: str, barcode: Optional[
                 )
                 db.add(inv_item)
                 db.flush()
+                predict_inventory_item(db, inv_item)
 
                 ocr_result.inventory_item_id = inv_item.id
 
@@ -306,11 +315,12 @@ def process_queued_scan(ocr_result_id: UUID, image_path: str, barcode: Optional[
         db.rollback()
         logger.error(f"[Worker] Failed background scan task: {exc}", exc_info=True)
         try:
+            import traceback
             db2 = SessionLocal()
             ocr_result = db2.query(OCRResult).filter(OCRResult.id == ocr_result_id).first()
             if ocr_result:
                 ocr_result.ocr_status = "failed"
-                ocr_result.failure_reason = str(exc)
+                ocr_result.failure_reason = str(traceback.format_exc())[:1000]
                 db2.commit()
             db2.close()
         except:
@@ -445,6 +455,10 @@ def get_scan_history(db: Session = Depends(get_db)):
                 "mrp": float(r.mrp_detected) if r.mrp_detected else None,
                 "raw_text": r.raw_text,
                 "confidence": float(r.overall_confidence) if r.overall_confidence else 0.0,
+                "ml_decision": r.inventory_item.ml_decision if hasattr(r, 'inventory_item') and r.inventory_item else None,
+                "ml_confidence": float(r.inventory_item.ml_confidence) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.ml_confidence else None,
+                "adjusted_remaining": float(r.inventory_item.adjusted_remaining) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.adjusted_remaining else None,
+                "arrhenius_remaining": float(r.inventory_item.arrhenius_remaining) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.arrhenius_remaining else None,
             },
             "ocr_blocks": r.extracted_text_blocks
         })
@@ -467,9 +481,11 @@ def get_ocr_result_status(result_id: UUID, db: Session = Depends(get_db)):
         
     return success_response({
         "id": str(r.id),
+        "session_id": str(r.scan_session_id) if r.scan_session_id else None,
         "status": r.ocr_status,
         "failure_reason": r.failure_reason,
         "image_url": img_url,
+        "created_at": r.created_at.isoformat() if r.created_at else None,
         "product": {
             "name": r.extracted_product_name or (r.product.name if r.product else "Unknown Product"),
             "brand": r.extracted_brand or (r.product.brand if r.product else None),
@@ -482,6 +498,10 @@ def get_ocr_result_status(result_id: UUID, db: Session = Depends(get_db)):
             "mrp": float(r.mrp_detected) if r.mrp_detected else None,
             "raw_text": r.raw_text,
             "confidence": float(r.overall_confidence) if r.overall_confidence else 0.0,
+            "ml_decision": r.inventory_item.ml_decision if hasattr(r, 'inventory_item') and r.inventory_item else None,
+            "ml_confidence": float(r.inventory_item.ml_confidence) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.ml_confidence else None,
+            "adjusted_remaining": float(r.inventory_item.adjusted_remaining) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.adjusted_remaining else None,
+            "arrhenius_remaining": float(r.inventory_item.arrhenius_remaining) if hasattr(r, 'inventory_item') and r.inventory_item and r.inventory_item.arrhenius_remaining else None,
         },
         "ocr_blocks": r.extracted_text_blocks
     }, "OCR status retrieved")

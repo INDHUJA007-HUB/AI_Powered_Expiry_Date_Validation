@@ -5,6 +5,7 @@ from datetime import date
 from typing import Any, Optional
 from pydantic import BaseModel
 import json
+from app.schemas.database_schema import InventoryItemUpdate
 from app.models.audit_log import AuditLog
 from app.models.ocr_result import OCRResult
 
@@ -29,6 +30,13 @@ def _inventory_to_dict(item: InventoryItem, remaining_days: Optional[int] = None
         "status": item.operator_decision or item.intake_status or "PENDING",
         "decision_reason": item.notes or item.status_reason,
         "created_at": item.created_at.isoformat() if item.created_at else None,
+        # ML Shelf Life Decision fields
+        "ml_decision": item.ml_decision if hasattr(item, 'ml_decision') else None,
+        "ml_confidence": float(item.ml_confidence) if hasattr(item, 'ml_confidence') and item.ml_confidence else None,
+        "adjusted_remaining": float(item.adjusted_remaining) if hasattr(item, 'adjusted_remaining') and item.adjusted_remaining else None,
+        "arrhenius_remaining": float(item.arrhenius_remaining) if hasattr(item, 'arrhenius_remaining') and item.arrhenius_remaining else None,
+        "ml_status": item.ml_status if hasattr(item, 'ml_status') else None,
+        "ml_processed_at": item.ml_processed_at.isoformat() if hasattr(item, 'ml_processed_at') and item.ml_processed_at else None,
     }
 
 class InventoryIntakeRequest(BaseModel):
@@ -92,6 +100,51 @@ def get_inventory_item(item_id: UUID, db: Session = Depends(get_db)):
     if not item:
         raise HTTPException(status_code=404, detail="Inventory item not found")
     return success_response(_inventory_to_dict(item), "Inventory item fetched successfully")
+
+@router.put("/{item_id}")
+def update_inventory_item(item_id: UUID, payload: InventoryItemUpdate, db: Session = Depends(get_db)):
+    item = db.query(InventoryItem).filter(InventoryItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Inventory item not found")
+    
+    update_data = payload.model_dump(exclude_unset=True)
+    for key, value in update_data.items():
+        setattr(item, key, value)
+        
+    db.commit()
+    db.refresh(item)
+    
+    audit_log = AuditLog(
+        event_type="inventory.update",
+        entity_type="inventory_item",
+        entity_id=str(item.id),
+        action="update",
+        message="Inventory item updated manually.",
+        metadata_json=update_data
+    )
+    db.add(audit_log)
+    db.commit()
+    
+    return success_response(_inventory_to_dict(item), "Inventory item updated successfully")
+
+@router.delete("/{item_id}")
+def delete_inventory_item(item_id: UUID, db: Session = Depends(get_db)):
+    item = db.query(InventoryItem).filter(InventoryItem.id == item_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Inventory item not found")
+        
+    # Optional: Log deletion before removing
+    audit_log = AuditLog(
+        event_type="inventory.delete",
+        entity_type="inventory_item",
+        entity_id=str(item.id),
+        action="delete",
+        message="Inventory item deleted manually."
+    )
+    db.add(audit_log)
+    db.delete(item)
+    db.commit()
+    return success_response(None, "Inventory item deleted successfully")
 
 from app.models.product import Product
 from datetime import datetime

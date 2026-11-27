@@ -1,6 +1,6 @@
 // API Service for interacting with the backend
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
-const AUTH_BASE_URL = process.env.NEXT_PUBLIC_AUTH_URL || "http://localhost:8000";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api/v1";
+const AUTH_BASE_URL = process.env.NEXT_PUBLIC_AUTH_URL || "http://localhost:8001";
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -13,6 +13,7 @@ export interface Product {
   brand: string | null;
   description: string | null;
   mrp: number | null;
+  warehouse_location: string | null;
   is_perishable: boolean | null;
   image_url: string | null;
   created_at: string;
@@ -29,6 +30,7 @@ export interface ProductCreate {
   manufacturer?: string;
   description?: string;
   mrp?: number;
+  warehouse_location?: string;
   is_perishable?: boolean;
 }
 
@@ -40,6 +42,7 @@ export interface ProductUpdate {
   brand?: string;
   description?: string;
   mrp?: number;
+  warehouse_location?: string;
   is_perishable?: boolean;
 }
 
@@ -53,16 +56,25 @@ export interface InventoryItem {
   status: string;
   decision_reason: string | null;
   created_at: string;
+  ml_decision?: string | null;
+  ml_confidence?: number | null;
+  adjusted_remaining?: number | null;
+  arrhenius_remaining?: number | null;
+  ml_status?: string | null;
+  ml_processed_at?: string | null;
+  operator_decision?: string | null;
+  intake_status?: string | null;
 }
 
 export interface InventoryIntakeRequest {
-  product_id: string;
+  product_id?: string;
   barcode_scan_id?: string;
   ocr_result_id?: string;
   batch_number?: string;
   manufacturing_date?: string;
   expiry_date?: string;
-  status: string;
+  status?: string;
+  barcode?: string;
 }
 
 export interface DashboardStats {
@@ -256,7 +268,7 @@ export const productApi = {
 
   async update(id: string, product: ProductUpdate): Promise<Product> {
     const response = await apiFetch<ApiResponse<Product>>(`/products/${id}`, {
-      method: "PUT",
+      method: "PATCH",
       body: JSON.stringify(product),
     });
     return response.data;
@@ -287,6 +299,20 @@ export const inventoryApi = {
       `/inventory/${id}`
     );
     return response.data;
+  },
+
+  async update(id: string, data: Partial<InventoryItem>): Promise<InventoryItem> {
+    const response = await apiFetch<ApiResponse<InventoryItem>>(`/inventory/${id}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    });
+    return response.data;
+  },
+
+  async delete(id: string): Promise<void> {
+    await apiFetch<ApiResponse<null>>(`/inventory/${id}`, {
+      method: "DELETE",
+    });
   },
 
   async intake(data: InventoryIntakeRequest): Promise<InventoryItem> {
@@ -345,51 +371,115 @@ export const scanApi = {
 
 export interface ScanAlert {
   id: string;
+  scan_session_id: string | null;
   inventory_item_id: string | null;
-  product_name: string;
   alert_type: string;
   severity: string;
   message: string;
+  issue: string;
   is_resolved: boolean;
   created_at: string | null;
   resolved_at: string | null;
+  product_name: string;
+  barcode: string;
+}
+
+export interface AlertDetails extends ScanAlert {
+  error_reason: string;
+  ocr_raw_text: string | null;
+  detected_mfg: string | null;
+  detected_exp: string | null;
+  detected_batch: string | null;
+  image_url: string | null;
+}
+
+export interface AlertSummary {
+  total_alerts: number;
+  critical_alerts: number;
+  warnings: number;
+  resolved_alerts: number;
+  resolved_today: number;
+  ocr_failed: number;
+  missing_exp: number;
+  unknown_barcode: number;
+  pending_reviews: number;
 }
 
 export interface ManualReview {
   id: string;
+  scan_session_id: string | null;
   inventory_item_id: string | null;
-  product_name: string;
   review_type: string;
   review_status: string;
-  human_decision: string | null;
-  review_notes: string | null;
   created_at: string | null;
+  product_name: string;
+  barcode: string;
+  batch_number: string | null;
+  original_mfg_date: string | null;
+  original_expiry_date: string | null;
+  corrected_mfg_date: string | null;
+  corrected_expiry_date: string | null;
+  human_decision: string | null;
 }
 
 export const alertApi = {
-  async getAlerts(): Promise<ScanAlert[]> {
-    const response = await apiFetch<ApiResponse<{ alerts: ScanAlert[] }>>("/alerts");
+  async getSummary(): Promise<AlertSummary> {
+    const response = await apiFetch<ApiResponse<AlertSummary>>("/alerts/summary");
+    return response.data;
+  },
+
+  async getAlerts(params?: { status?: string; search?: string; severity?: string; alert_type?: string }): Promise<ScanAlert[]> {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.append("status", params.status);
+    if (params?.search) searchParams.append("search", params.search);
+    if (params?.severity) searchParams.append("severity", params.severity);
+    if (params?.alert_type) searchParams.append("alert_type", params.alert_type);
+    
+    const query = searchParams.toString() ? `?${searchParams.toString()}` : "";
+    const response = await apiFetch<ApiResponse<{ alerts: ScanAlert[] }>>(`/alerts${query}`);
     return response.data.alerts;
   },
   
-  async resolveAlert(alertId: string): Promise<{ id: string; is_resolved: boolean }> {
+  async getAlertDetails(alertId: string): Promise<AlertDetails> {
+    const response = await apiFetch<ApiResponse<AlertDetails>>(`/alerts/${alertId}`);
+    return response.data;
+  },
+
+  async resolveAlert(alertId: string, notes?: string): Promise<{ id: string; is_resolved: boolean }> {
     const response = await apiFetch<ApiResponse<{ id: string; is_resolved: boolean }>>(`/alerts/${alertId}/resolve`, {
       method: "POST",
+      body: JSON.stringify({ notes }),
     });
     return response.data;
   },
 };
 
 export const reviewApi = {
-  async getReviews(): Promise<ManualReview[]> {
-    const response = await apiFetch<ApiResponse<{ reviews: ManualReview[] }>>("/reviews");
+  async getReviews(params?: { status?: string; search?: string }): Promise<ManualReview[]> {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.append("status", params.status);
+    if (params?.search) searchParams.append("search", params.search);
+    
+    const query = searchParams.toString() ? `?${searchParams.toString()}` : "";
+    const response = await apiFetch<ApiResponse<{ reviews: ManualReview[] }>>(`/reviews${query}`);
     return response.data.reviews;
   },
   
-  async resolveReview(reviewId: string, decision: string, notes?: string): Promise<{ id: string; status: string }> {
-    const response = await apiFetch<ApiResponse<{ id: string; status: string }>>(`/reviews/${reviewId}/resolve`, {
+  async correctReview(
+    reviewId: string, 
+    data: { 
+      decision: string;
+      corrected_product_name?: string;
+      corrected_mfg_date?: string;
+      corrected_expiry_date?: string;
+      corrected_batch_number?: string;
+      corrected_description?: string;
+      reviewer_note?: string;
+    }
+  ): Promise<{ id: string; status: string }> {
+    const response = await apiFetch<ApiResponse<{ id: string; status: string }>>(`/reviews/${reviewId}/correct`, {
       method: "POST",
-      body: JSON.stringify({ decision, notes }),
+      body: JSON.stringify(data),
     });
     return response.data;
   },

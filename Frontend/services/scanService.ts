@@ -21,7 +21,9 @@ export interface OCRData {
 }
 
 // Scan routes are mounted at /api/scan — separate from /api/v1
-const SCAN_BASE = "http://localhost:8000/api/scan";
+const configuredScanBase =
+  process.env.NEXT_PUBLIC_SCAN_URL || "http://localhost:8001/api/scan";
+const SCAN_BASE = configuredScanBase.replace("/api/v1/scan", "/api/scan");
 
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -200,6 +202,10 @@ export interface OCRHistoryItem {
     mrp: number | null;
     raw_text: string | null;
     confidence: number;
+    ml_decision?: string | null;
+    ml_confidence?: number | null;
+    adjusted_remaining?: number | null;
+    arrhenius_remaining?: number | null;
   };
   ocr_blocks: {
     width: number;

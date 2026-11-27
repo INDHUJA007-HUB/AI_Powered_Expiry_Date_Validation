@@ -12,6 +12,7 @@ from app.models.product_image import ProductImage
 from app.models.ocr_result import OCRResult
 from app.models.inventory import InventoryItem
 from app.models.audit_log import AuditLog
+from app.services.shelf_life_prediction_service import predict_inventory_item
 
 log = logging.getLogger("scan_service")
 
@@ -91,7 +92,19 @@ class ScanService:
         try:
             # 1. Barcode Scan
             product = db.query(Product).filter(Product.barcode == payload.get("barcode")).first()
-            if product:
+            if not product:
+                product_name = payload.get("product_name") or "Unknown OCR Product"
+                product = Product(
+                    name=product_name,
+                    brand=payload.get("brand"),
+                    description=payload.get("description"),
+                    barcode=payload.get("barcode"),
+                    sku=f"OCR-{uuid.uuid4()}",
+                    is_perishable=True,
+                )
+                db.add(product)
+                db.flush()
+            else:
                 # Update placeholder details if operator manually corrected them
                 if product.name == "Pending OCR Scan" or not product.name:
                     if payload.get("product_name"):
@@ -99,52 +112,63 @@ class ScanService:
                 if (not product.brand) and payload.get("brand"):
                     product.brand = payload.get("brand")
                 db.add(product)
-                
+
             b_scan = BarcodeScan(
                 raw_barcode=payload.get("barcode"),
                 scan_session_id=session.id,
-                product_id=product.id if product else None,
-                scan_status="success" if product else "not_found"
+                product_id=product.id,
+                scan_status="success"
             )
             db.add(b_scan)
             db.flush() # flush to get b_scan.id
 
             # 2. Product Image
-            p_image = ProductImage(
-                product_id=product.id if product else None,
-                scan_session_id=session.id,
-                file_url=payload.get("image_path"),
-                file_path=payload.get("image_path"),
-                file_size_bytes=1024, # Mock size
-                mime_type="image/jpeg"
-            )
-            db.add(p_image)
-            db.flush() # flush to get p_image.id
+            p_image = db.query(ProductImage).filter(ProductImage.scan_session_id == session.id).first()
+            if not p_image:
+                p_image = ProductImage(
+                    product_id=product.id,
+                    scan_session_id=session.id,
+                    file_url=payload.get("image_path"),
+                    file_path=payload.get("image_path"),
+                    file_size_bytes=1024, # Mock size
+                    mime_type="image/jpeg"
+                )
+                db.add(p_image)
+                db.flush()
 
             # 3. OCR Result
-            ocr_res = OCRResult(
-                scan_session_id=session.id,
-                product_image_id=p_image.id,
-                raw_text=payload.get("raw_text"),
-                ocr_confidence=payload.get("confidence"),
-                extracted_product_name=payload.get("product_name"),
-                extracted_brand=payload.get("brand"),
-                extracted_description=payload.get("description"),
-                candidate_mfg_date=payload.get("manufacturing_date"),
-                candidate_expiry_date=payload.get("expiry_date"),
-                batch_number_detected=payload.get("batch_number"),
-                mrp_detected=payload.get("mrp"),
-                candidate_packed_date=payload.get("packed_date"),
-                ocr_status="completed"
-            )
-            db.add(ocr_res)
+            # Update existing if available
+            ocr_res = db.query(OCRResult).filter(OCRResult.scan_session_id == session.id).first()
+            if not ocr_res:
+                ocr_res = OCRResult(
+                    scan_session_id=session.id,
+                    product_image_id=p_image.id,
+                    product_id=product.id,
+                    raw_text=payload.get("raw_text"),
+                    overall_confidence=payload.get("confidence"),
+                    ocr_confidence=payload.get("confidence"),
+                    extracted_product_name=payload.get("product_name"),
+                    extracted_brand=payload.get("brand"),
+                    extracted_description=payload.get("description"),
+                    candidate_mfg_date=payload.get("manufacturing_date"),
+                    candidate_expiry_date=payload.get("expiry_date"),
+                    batch_number_detected=payload.get("batch_number"),
+                    mrp_detected=payload.get("mrp"),
+                    candidate_packed_date=payload.get("packed_date"),
+                    ocr_status="completed"
+                )
+                db.add(ocr_res)
+            else:
+                ocr_res.raw_text = payload.get("raw_text") or ocr_res.raw_text
+                ocr_res.candidate_mfg_date = payload.get("manufacturing_date") or ocr_res.candidate_mfg_date
+                ocr_res.candidate_expiry_date = payload.get("expiry_date") or ocr_res.candidate_expiry_date
+                ocr_res.batch_number_detected = payload.get("batch_number") or ocr_res.batch_number_detected
+                ocr_res.mrp_detected = payload.get("mrp") or ocr_res.mrp_detected
+                ocr_res.ocr_status = "completed"
+            
             db.flush()
 
             # 4. Inventory Item
-            if not product:
-                # If no product, we must abort inventory creation to avoid constraint violation
-                raise ValueError("Product not found in database. Manual creation required.")
-
             inv_item = InventoryItem(
                 product_id=product.id,
                 barcode_scan_id=b_scan.id,
@@ -159,6 +183,7 @@ class ScanService:
             )
             db.add(inv_item)
             db.flush()
+            predict_inventory_item(db, inv_item)
 
             # 5. Audit Log
             audit = AuditLog(

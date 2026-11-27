@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect } from "react";
 import {
   ArrowLeft,
   FolderKanban,
@@ -69,8 +69,8 @@ interface InvestigationCase {
   timeline: CaseTimeline[];
 }
 
-export default function CaseDetailsPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = use(params);
+export default function CaseDetailsPage({ params }: { params: { id: string } }) {
+  const { id } = params;
 
   const [caseObj, setCaseObj] = useState<InvestigationCase | null>(null);
   const [activeTab, setActiveTab] = useState<"info" | "notes" | "evidence" | "timeline">("info");

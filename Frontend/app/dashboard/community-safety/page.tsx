@@ -136,6 +136,89 @@ interface CaseTimeline {
   created_at: string;
 }
 
+type ApiEnvelope<T> = { data: T };
+type ProductNameMap = Record<string, string>;
+
+const unwrapArray = <T,>(raw: T[] | ApiEnvelope<T[]> | null | undefined): T[] => {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.data)) return raw.data;
+  return [];
+};
+
+const unwrapItem = <T,>(raw: T | ApiEnvelope<T> | null | undefined): T | null => {
+  if (!raw) return null;
+  return "data" in raw ? raw.data : raw;
+};
+
+const normalizeReport = (report: any): ProductReport => ({
+  ...report,
+  product_name: report.product_name || "Unknown product",
+  store_name: report.store_name || report.purchase_location || null,
+  store_location: report.store_location || null,
+  images: Array.isArray(report.images)
+    ? report.images.map((image: any) => ({
+        ...image,
+        created_at: image.created_at || image.uploaded_at,
+      }))
+    : [],
+});
+
+const productNameKey = (barcode?: string, batchNumber?: string | null) => `${barcode || ""}|${batchNumber || ""}`;
+
+const buildProductNameMap = (reports: any[]): ProductNameMap => {
+  return reports.reduce<ProductNameMap>((acc, report) => {
+    if (!report?.product_name) return acc;
+    if (report.barcode) acc[report.barcode] ||= report.product_name;
+    if (report.barcode) acc[productNameKey(report.barcode, report.batch_number)] ||= report.product_name;
+    return acc;
+  }, {});
+};
+
+const calculateClusterRisk = (cluster: any) => {
+  if (typeof cluster.risk_score === "number") return cluster.risk_score;
+
+  const totalReports = cluster.total_reports ?? cluster.affected_reports_count ?? 0;
+  const affectedUsers = cluster.affected_users_count ?? 0;
+  const severityBase: Record<string, number> = {
+    LOW: 18,
+    MEDIUM: 32,
+    HIGH: 58,
+    CRITICAL: 76,
+  };
+  const base = severityBase[cluster.severity] ?? 28;
+  return Math.min(95, Math.round(base + Math.log2(totalReports + 1) * 7 + Math.min(10, affectedUsers)));
+};
+
+const normalizeCluster = (cluster: any, productNames: ProductNameMap = {}): IssueCluster => ({
+  ...cluster,
+  product_name:
+    cluster.product_name ||
+    productNames[productNameKey(cluster.barcode, cluster.batch_number)] ||
+    productNames[cluster.barcode] ||
+    "Uncatalogued product",
+  issue_type: cluster.issue_type || cluster.primary_issue_type,
+  total_reports: cluster.total_reports ?? cluster.affected_reports_count ?? 0,
+  risk_score: calculateClusterRisk(cluster),
+});
+
+const normalizeAlert = (alert: any): SafetyAlert => ({
+  ...alert,
+  message: alert.message || alert.description || alert.title || "Safety alert generated.",
+});
+
+const normalizeTimeline = (event: any): CaseTimeline => ({
+  ...event,
+  description: event.description || event.event_description || "",
+  created_by: event.created_by || event.performed_by || "SYSTEM",
+});
+
+const normalizeCase = (caseObj: any): InvestigationCase => ({
+  ...caseObj,
+  case_code: caseObj.case_code || caseObj.case_number,
+  resolution_summary: caseObj.resolution_summary || caseObj.resolution || null,
+  resolved_at: caseObj.resolved_at || caseObj.closed_at || null,
+});
+
 export default function CommunitySafetyPage() {
   const [activeTab, setActiveTab] = useState<"overview" | "reports" | "clusters" | "alerts" | "cases">("overview");
   
@@ -188,6 +271,10 @@ export default function CommunitySafetyPage() {
     openCases: 0,
     avgCredibility: 0,
   });
+  const safeReports = Array.isArray(reports) ? reports : [];
+  const safeClusters = Array.isArray(clusters) ? clusters : [];
+  const safeAlerts = Array.isArray(alerts) ? alerts : [];
+  const safeCases = Array.isArray(cases) ? cases : [];
 
   useEffect(() => {
     fetchInitialData();
@@ -198,38 +285,50 @@ export default function CommunitySafetyPage() {
     setErrorMsg(null);
     try {
       if (activeTab === "overview") {
-        const reportsList = await apiFetch<{ data: ProductReport[] }>("/community/reports?limit=50");
-        const alertsList = await apiFetch<{ data: SafetyAlert[] }>("/community/alerts?limit=50");
-        const casesList = await apiFetch<{ data: InvestigationCase[] }>("/community/cases?limit=50");
-        const clustersList = await apiFetch<{ data: IssueCluster[] }>("/community/clusters?limit=50");
+        const [reportsRaw, alertsRaw, casesRaw, clustersRaw] = await Promise.all([
+          apiFetch<any>("/community/reports?limit=50"),
+          apiFetch<any>("/community/alerts?limit=50"),
+          apiFetch<any>("/community/cases?limit=50"),
+          apiFetch<any>("/community/clusters?limit=50"),
+        ]);
+        const reportsList = unwrapArray<any>(reportsRaw).map(normalizeReport);
+        const productNames = buildProductNameMap(reportsList);
+        const alertsList = unwrapArray<any>(alertsRaw).map(normalizeAlert);
+        const casesList = unwrapArray<any>(casesRaw).map(normalizeCase);
+        const clustersList = unwrapArray<any>(clustersRaw).map((cluster) => normalizeCluster(cluster, productNames));
 
-        setReports(reportsList.data);
-        setAlerts(alertsList.data);
-        setCases(casesList.data);
-        setClusters(clustersList.data);
+        setReports(reportsList);
+        setAlerts(alertsList);
+        setCases(casesList);
+        setClusters(clustersList);
 
         // Compute local stats
-        const activeAlertCount = alertsList.data.filter(a => a.status === "ACTIVE").length;
-        const openCaseCount = casesList.data.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").length;
+        const activeAlertCount = alertsList.filter(a => a.status === "ACTIVE").length;
+        const openCaseCount = casesList.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").length;
         
         setStats({
-          totalReports: reportsList.data.length,
+          totalReports: reportsList.length,
           activeAlerts: activeAlertCount,
           openCases: openCaseCount,
           avgCredibility: 72.5, // placeholder
         });
       } else if (activeTab === "reports") {
-        const data = await apiFetch<{ data: ProductReport[] }>("/community/reports?limit=100");
-        setReports(data.data);
+        const data = unwrapArray<any>(await apiFetch<any>("/community/reports?limit=100")).map(normalizeReport);
+        setReports(data);
       } else if (activeTab === "clusters") {
-        const data = await apiFetch<{ data: IssueCluster[] }>("/community/clusters?limit=100");
-        setClusters(data.data);
+        const [clustersRaw, reportsRaw] = await Promise.all([
+          apiFetch<any>("/community/clusters?limit=100"),
+          apiFetch<any>("/community/reports?limit=100"),
+        ]);
+        const productNames = buildProductNameMap(unwrapArray<any>(reportsRaw).map(normalizeReport));
+        const data = unwrapArray<any>(clustersRaw).map((cluster) => normalizeCluster(cluster, productNames));
+        setClusters(data);
       } else if (activeTab === "alerts") {
-        const data = await apiFetch<{ data: SafetyAlert[] }>("/community/alerts?limit=100");
-        setAlerts(data.data);
+        const data = unwrapArray<any>(await apiFetch<any>("/community/alerts?limit=100")).map(normalizeAlert);
+        setAlerts(data);
       } else if (activeTab === "cases") {
-        const data = await apiFetch<{ data: InvestigationCase[] }>("/community/cases?limit=100");
-        setCases(data.data);
+        const data = unwrapArray<any>(await apiFetch<any>("/community/cases?limit=100")).map(normalizeCase);
+        setCases(data);
       }
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to load database records.");
@@ -243,8 +342,8 @@ export default function CommunitySafetyPage() {
     setSelectedReport(report);
     setSelectedReportCredibility(null);
     try {
-      const res = await apiFetch<{ data: CredibilityResponse }>(`/community/reports/${report.id}/credibility`);
-      setSelectedReportCredibility(res.data);
+      const res = unwrapItem<CredibilityResponse>(await apiFetch<any>(`/community/reports/${report.id}/credibility`));
+      setSelectedReportCredibility(res);
     } catch (err: any) {
       console.error(err);
     }
@@ -253,10 +352,10 @@ export default function CommunitySafetyPage() {
   const handleRecalculateCredibility = async (reportId: string) => {
     setActionLoading(true);
     try {
-      const res = await apiFetch<{ data: CredibilityResponse }>(`/community/reports/${reportId}/recalculate`, {
+      const res = unwrapItem<CredibilityResponse>(await apiFetch<any>(`/community/reports/${reportId}/recalculate`, {
         method: "POST"
-      });
-      setSelectedReportCredibility(res.data);
+      }));
+      setSelectedReportCredibility(res);
     } catch (err: any) {
       alert("Recalculation failed: " + err.message);
     } finally {
@@ -269,8 +368,8 @@ export default function CommunitySafetyPage() {
     setSelectedCluster(cluster);
     setSelectedClusterReports([]);
     try {
-      const res = await apiFetch<{ data: ProductReport[] }>(`/community/clusters/${cluster.id}/reports`);
-      setSelectedClusterReports(res.data);
+      const res = unwrapArray<any>(await apiFetch<any>(`/community/clusters/${cluster.id}/reports`)).map(normalizeReport);
+      setSelectedClusterReports(res);
     } catch (err: any) {
       console.error(err);
     }
@@ -297,8 +396,8 @@ export default function CommunitySafetyPage() {
       alert("Alert acknowledged successfully.");
       fetchInitialData();
       if (selectedAlert) {
-        const updated = await apiFetch<{ data: SafetyAlert }>(`/community/alerts/${alertId}`);
-        setSelectedAlert(updated.data);
+        const updated = unwrapItem<any>(await apiFetch<any>(`/community/alerts/${alertId}`));
+        setSelectedAlert(updated ? normalizeAlert(updated) : null);
       }
     } catch (err: any) {
       alert("Acknowledge failed: " + err.message);
@@ -342,25 +441,13 @@ export default function CommunitySafetyPage() {
 
   const fetchCaseFolderDetails = async (caseId: string) => {
     try {
-      const notesList = await apiFetch<CaseNote[]>(`/community/cases/${caseId}/notes`);
-      const timelineList = await apiFetch<CaseTimeline[]>(`/community/cases/${caseId}/timeline`);
-      
-      setCaseNotes(notesList);
-      setCaseTimeline(timelineList);
+      const caseDetails = unwrapItem<any>(await apiFetch<any>(`/community/cases/${caseId}`));
+      if (!caseDetails) return;
 
-      // Notes are stored in DB, evidence list can be computed or queried.
-      // In the DB model, we also have attachments or file links.
-      // Let's fetch case info to get evidence, or filter notes by type/structure.
-      setCaseEvidence([
-        {
-          id: "ev-1",
-          evidence_type: "LAB_REPORT",
-          file_url: "https://pgn-evidence-store.internal/reports/LAB-98012.pdf",
-          description: "Batch purity chemical assay laboratory report",
-          uploaded_by: "QA_LEAD",
-          uploaded_at: new Date().toISOString()
-        }
-      ]);
+      setSelectedCase(normalizeCase(caseDetails));
+      setCaseNotes(unwrapArray<CaseNote>(caseDetails.notes));
+      setCaseEvidence(unwrapArray<CaseEvidence>(caseDetails.evidence));
+      setCaseTimeline(unwrapArray<any>(caseDetails.timeline).map(normalizeTimeline));
     } catch (err) {
       console.error(err);
     }
@@ -370,11 +457,11 @@ export default function CommunitySafetyPage() {
     if (!selectedCase || !assignee) return;
     setActionLoading(true);
     try {
-      const updated = await apiFetch<InvestigationCase>(
+      const updated = unwrapItem<any>(await apiFetch<any>(
         `/community/cases/${selectedCase.id}/assign?officer=${encodeURIComponent(assignee)}`,
         { method: "PATCH" }
-      );
-      setSelectedCase(updated);
+      ));
+      setSelectedCase(updated ? normalizeCase(updated) : null);
       await fetchCaseFolderDetails(selectedCase.id);
       alert(`Case assigned to ${assignee}`);
     } catch (err: any) {
@@ -388,11 +475,11 @@ export default function CommunitySafetyPage() {
     if (!selectedCase) return;
     setActionLoading(true);
     try {
-      const updated = await apiFetch<InvestigationCase>(
+      const updated = unwrapItem<any>(await apiFetch<any>(
         `/community/cases/${selectedCase.id}/status?status=${statusStr}&remarks=${encodeURIComponent(caseTransitionRemarks)}`,
         { method: "PATCH" }
-      );
-      setSelectedCase(updated);
+      ));
+      setSelectedCase(updated ? normalizeCase(updated) : null);
       setCaseTransitionRemarks("");
       await fetchCaseFolderDetails(selectedCase.id);
       alert(`Status updated to ${statusStr}`);
@@ -410,11 +497,11 @@ export default function CommunitySafetyPage() {
     }
     setActionLoading(true);
     try {
-      const updated = await apiFetch<InvestigationCase>(
+      const updated = unwrapItem<any>(await apiFetch<any>(
         `/community/cases/${selectedCase.id}/resolve?resolution=${encodeURIComponent(resolutionSummary)}&final_decision=${finalDecision}`,
         { method: "PATCH" }
-      );
-      setSelectedCase(updated);
+      ));
+      setSelectedCase(updated ? normalizeCase(updated) : null);
       await fetchCaseFolderDetails(selectedCase.id);
       alert("Investigation resolved successfully.");
     } catch (err: any) {
@@ -428,11 +515,11 @@ export default function CommunitySafetyPage() {
     if (!selectedCase) return;
     setActionLoading(true);
     try {
-      const updated = await apiFetch<InvestigationCase>(
+      const updated = unwrapItem<any>(await apiFetch<any>(
         `/community/cases/${selectedCase.id}/close`,
         { method: "PATCH" }
-      );
-      setSelectedCase(updated);
+      ));
+      setSelectedCase(updated ? normalizeCase(updated) : null);
       await fetchCaseFolderDetails(selectedCase.id);
       alert("Investigation case successfully closed.");
     } catch (err: any) {
@@ -564,7 +651,7 @@ export default function CommunitySafetyPage() {
               : "border-transparent text-gray-500 hover:text-gray-900"
           }`}
         >
-          Customer Reports ({reports.length})
+          Customer Reports ({safeReports.length})
         </button>
         <button
           onClick={() => setActiveTab("clusters")}
@@ -574,7 +661,7 @@ export default function CommunitySafetyPage() {
               : "border-transparent text-gray-500 hover:text-gray-900"
           }`}
         >
-          Issue Clusters ({clusters.length})
+          Issue Clusters ({safeClusters.length})
         </button>
         <button
           onClick={() => setActiveTab("alerts")}
@@ -584,7 +671,7 @@ export default function CommunitySafetyPage() {
               : "border-transparent text-gray-500 hover:text-gray-900"
           }`}
         >
-          Safety Alerts ({alerts.filter(a => a.status === "ACTIVE").length})
+          Safety Alerts ({safeAlerts.filter(a => a.status === "ACTIVE").length})
         </button>
         <button
           onClick={() => setActiveTab("cases")}
@@ -594,7 +681,7 @@ export default function CommunitySafetyPage() {
               : "border-transparent text-gray-500 hover:text-gray-900"
           }`}
         >
-          Investigations & Cases ({cases.length})
+          Investigations & Cases ({safeCases.length})
         </button>
       </div>
 
@@ -662,8 +749,8 @@ export default function CommunitySafetyPage() {
                     </button>
                   </div>
                   <div className="p-5 divide-y divide-gray-100 overflow-y-auto max-h-[360px]">
-                    {alerts.filter(a => a.status === "ACTIVE").length > 0 ? (
-                      alerts.filter(a => a.status === "ACTIVE").map(alert => (
+                    {safeAlerts.filter(a => a.status === "ACTIVE").length > 0 ? (
+                      safeAlerts.filter(a => a.status === "ACTIVE").map(alert => (
                         <div key={alert.id} className="py-4 first:pt-0 last:pb-0 flex items-start justify-between gap-4">
                           <div>
                             <div className="flex items-center gap-2">
@@ -706,8 +793,8 @@ export default function CommunitySafetyPage() {
                     </button>
                   </div>
                   <div className="p-5 divide-y divide-gray-100 overflow-y-auto max-h-[360px]">
-                    {cases.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").length > 0 ? (
-                      cases.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").map(c => (
+                    {safeCases.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").length > 0 ? (
+                      safeCases.filter(c => c.status !== "CLOSED" && c.status !== "RESOLVED").map(c => (
                         <div key={c.id} className="py-4 first:pt-0 last:pb-0">
                           <div className="flex items-center justify-between">
                             <span className="text-sm font-bold text-gray-900">{c.case_code}</span>
@@ -756,7 +843,7 @@ export default function CommunitySafetyPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 text-sm">
-                    {reports.map(report => (
+                    {safeReports.map(report => (
                       <tr key={report.id} className="hover:bg-gray-50/50">
                         <td className="p-4">
                           <span className="font-mono text-xs font-bold text-gray-600 truncate block max-w-[120px]">
@@ -816,7 +903,7 @@ export default function CommunitySafetyPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 text-sm">
-                    {clusters.map(cluster => (
+                    {safeClusters.map(cluster => (
                       <tr key={cluster.id} className="hover:bg-gray-50/50">
                         <td className="p-4 font-bold text-gray-900 font-mono">{cluster.cluster_code}</td>
                         <td className="p-4">
@@ -884,7 +971,7 @@ export default function CommunitySafetyPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 text-sm">
-                    {alerts.map(alertObj => (
+                    {safeAlerts.map(alertObj => (
                       <tr key={alertObj.id} className="hover:bg-gray-50/50">
                         <td className="p-4 font-bold text-gray-900 font-mono">{alertObj.alert_code}</td>
                         <td className="p-4">
@@ -947,7 +1034,7 @@ export default function CommunitySafetyPage() {
                   <h3 className="font-bold text-gray-900">Investigation Cases</h3>
                 </div>
                 <div className="divide-y divide-gray-100 overflow-y-auto max-h-[600px]">
-                  {cases.map(caseObj => (
+                  {safeCases.map(caseObj => (
                     <div
                       key={caseObj.id}
                       onClick={() => handleViewCase(caseObj)}

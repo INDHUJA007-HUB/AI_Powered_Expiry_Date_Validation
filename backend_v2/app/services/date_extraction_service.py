@@ -210,7 +210,7 @@ class ExtractionResult:
 
 
 # Digit confusion mapping for OCR errors in dates
-DATE_CANDIDATE = re.compile(r'\b[A-Za-z0-9]{1,4}[/\-.][A-Za-z0-9]{1,4}[/\-.][A-Za-z0-9]{2,4}\b')
+DATE_CANDIDATE = re.compile(r'\b[A-Za-z0-9]{1,4}\s*[/\-.]\s*[A-Za-z0-9]{1,4}\s*[/\-.]\s*[A-Za-z0-9]{2,4}\b')
 DIGIT_CONFUSION = {'O': '0', 'I': '1', 'L': '1', 'S': '5', 'B': '8', 'Z': '2'}
 
 def clean_date_candidate(candidate: str) -> str:
@@ -240,12 +240,22 @@ def extract_fields(raw_text: str) -> ExtractionResult:
     if not raw_text or not raw_text.strip():
         return result
 
+    original_raw_text = raw_text
+
     # ── Pass 0: Clean up OCR artifacts in dates ────────────────────────────────
+    # Merge split lines while keeping original_raw_text intact for Pass 5
+    raw_text = raw_text.replace('\n', ' ')
     # Remove spaces around date separators (e.g., '13 / 05 / 20' -> '13/05/20')
     raw_text = re.sub(r'(\d)\s*([/\-.])\s*(\d)', r'\1\2\3', raw_text)
-    raw_text = re.sub(r'(\d)\s*([/\-.])\s*(\d)', r'\1\2\3', raw_text) # Run twice for overlapping (e.g. 1 / 2 / 3)
-    
-    # Clean up digit confusion (e.g. 09/O6/26 -> 09/06/26)
+    raw_text = re.sub(r'(\d)\s*([/\-.])\s*(\d)', r'\1\2\3', raw_text)  # overlapping separators
+
+    # ── Pass 0.25: Repair specific EasyOCR artifacts
+    # Fix missing second slash due to confusion with '0' (e.g. 17/05026 -> 17/05/26)
+    raw_text = re.sub(r'\b(\d{2}[/\-.]\d{2})0(\d{2,4})\b', r'\1/\2', raw_text)
+    # Fix year '20' misread as '10' or 'C0' (e.g. 06/1027 -> 06/2027)
+    raw_text = re.sub(r'\b(\d{2}[/\-.])(?:10|[CO]0)(\d{2})\b', r'\g<1>20\2', raw_text)
+
+    # ── Pass 0.75: Clean up date-like substrings of digit confusion (e.g. 09/O6/26 -> 09/06/26)
     raw_text = clean_date_substrings(raw_text)
 
     # ── Pass 1: collect every date with its position and context label ────────
@@ -361,7 +371,7 @@ def extract_fields(raw_text: str) -> ExtractionResult:
         result.candidate_weight = (weight_m.group(1) or weight_m.group(2)).strip()
 
     # ── Pass 5: Product Name Heuristic ────────────────────────────────────────
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    lines = [line.strip() for line in original_raw_text.splitlines() if line.strip()]
     for line in lines[:3]:
         # Skip lines that look like standard fields
         if any(p.search(line) for p in (MFG_PREFIX_PATTERN, EXP_PREFIX_PATTERN, PKD_PREFIX_PATTERN, BATCH_PATTERN, MRP_PATTERN, WEIGHT_PATTERN)):

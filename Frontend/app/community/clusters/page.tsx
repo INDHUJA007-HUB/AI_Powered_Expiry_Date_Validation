@@ -46,6 +46,59 @@ interface ProductReport {
   created_at: string;
 }
 
+type ProductNameMap = Record<string, string>;
+
+const productNameKey = (barcode?: string, batchNumber?: string | null) => `${barcode || ""}|${batchNumber || ""}`;
+
+const unwrapArray = <T,>(raw: T[] | { data?: T[] } | null | undefined): T[] => {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.data)) return raw.data;
+  return [];
+};
+
+const buildProductNameMap = (reports: any[]): ProductNameMap => {
+  return reports.reduce<ProductNameMap>((acc, report) => {
+    if (!report?.product_name) return acc;
+    if (report.barcode) acc[report.barcode] ||= report.product_name;
+    if (report.barcode) acc[productNameKey(report.barcode, report.batch_number)] ||= report.product_name;
+    return acc;
+  }, {});
+};
+
+const calculateClusterRisk = (cluster: any) => {
+  if (typeof cluster.risk_score === "number") return cluster.risk_score;
+
+  const totalReports = cluster.total_reports ?? cluster.affected_reports_count ?? 0;
+  const affectedUsers = cluster.affected_users_count ?? 0;
+  const severityBase: Record<string, number> = {
+    LOW: 18,
+    MEDIUM: 32,
+    HIGH: 58,
+    CRITICAL: 76,
+  };
+  const base = severityBase[cluster.severity] ?? 28;
+  return Math.min(95, Math.round(base + Math.log2(totalReports + 1) * 7 + Math.min(10, affectedUsers)));
+};
+
+const normalizeCluster = (cluster: any, productNames: ProductNameMap = {}): IssueCluster => ({
+  ...cluster,
+  product_name:
+    cluster.product_name ||
+    productNames[productNameKey(cluster.barcode, cluster.batch_number)] ||
+    productNames[cluster.barcode] ||
+    "Uncatalogued product",
+  issue_type: cluster.issue_type || cluster.primary_issue_type || "OTHER",
+  total_reports: cluster.total_reports ?? cluster.affected_reports_count ?? 0,
+  risk_score: calculateClusterRisk(cluster),
+});
+
+const normalizeReport = (report: any): ProductReport => ({
+  ...report,
+  product_name: report.product_name || "Unknown product",
+  store_name: report.store_name || report.purchase_location || null,
+  store_location: report.store_location || null,
+});
+
 export default function IssueClustersPage() {
   const [clusters, setClusters] = useState<IssueCluster[]>([]);
   const [loading, setLoading] = useState(true);
@@ -62,9 +115,12 @@ export default function IssueClustersPage() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch<{ data: IssueCluster[] } | IssueCluster[]>("/community/clusters?limit=100");
-      const data = Array.isArray(res) ? res : res.data || [];
-      setClusters(data);
+      const [clusterRes, reportRes] = await Promise.all([
+        apiFetch<{ data: IssueCluster[] } | IssueCluster[]>("/community/clusters?limit=100"),
+        apiFetch<{ data: ProductReport[] } | ProductReport[]>("/community/reports?limit=100"),
+      ]);
+      const productNames = buildProductNameMap(unwrapArray<any>(reportRes));
+      setClusters(unwrapArray<any>(clusterRes).map((cluster) => normalizeCluster(cluster, productNames)));
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to load issue clusters index.");
     } finally {
@@ -97,8 +153,8 @@ export default function IssueClustersPage() {
     setModalLoading(true);
     try {
       const res = await apiFetch<{ data: ProductReport[] } | ProductReport[]>(`/community/clusters/${cluster.id}/reports`);
-      const reportsData = Array.isArray(res) ? res : res.data || [];
-      setClusterReports(reportsData);
+      const reportsData = unwrapArray<any>(res);
+      setClusterReports(reportsData.map(normalizeReport));
     } catch (err) {
       console.error("Failed to fetch reports inside cluster:", err);
     } finally {

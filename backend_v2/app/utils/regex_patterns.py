@@ -8,31 +8,31 @@ import re
 
 # DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY  (4-digit year)
 DATE_DMY_PATTERN = re.compile(
-    r'(?<!\d)(0?[1-9]|[12][0-9]|3[01])([\/\-\.])(0?[1-9]|1[0-2])\2(20\d{2})(?!\d)'
+    r'(?<!\d)(0?[1-9]|[12][0-9]|3[01])\s*([\/\-\.])\s*(0?[1-9]|1[0-2])\s*\2\s*(20\d{2})(?!\d)'
 )
 
 # DD/MM/YY or DD-MM-YY  (2-digit year)
 DATE_DMY_SHORT_PATTERN = re.compile(
-    r'(?<!\d)(0?[1-9]|[12][0-9]|3[01])([\/\-\.])(0?[1-9]|1[0-2])\2(\d{2})(?!\d)'
+    r'(?<!\d)(0?[1-9]|[12][0-9]|3[01])\s*([\/\-\.])\s*(0?[1-9]|1[0-2])\s*\2\s*(\d{2})(?!\d)'
 )
 
 # MM/DD/YYYY or MM-DD-YYYY  (4-digit year)
 DATE_MDY_PATTERN = re.compile(
-    r'(?<!\d)(0?[1-9]|1[0-2])([\/\-\.])(0?[1-9]|[12][0-9]|3[01])\2(20\d{2})(?!\d)'
+    r'(?<!\d)(0?[1-9]|1[0-2])\s*([\/\-\.])\s*(0?[1-9]|[12][0-9]|3[01])\s*\2\s*(20\d{2})(?!\d)'
 )
 
 # MM/DD/YY or MM-DD-YY  (2-digit year)
 DATE_MDY_SHORT_PATTERN = re.compile(
-    r'(?<!\d)(0?[1-9]|1[0-2])([\/\-\.])(0?[1-9]|[12][0-9]|3[01])\2(\d{2})(?!\d)'
+    r'(?<!\d)(0?[1-9]|1[0-2])\s*([\/\-\.])\s*(0?[1-9]|[12][0-9]|3[01])\s*\2\s*(\d{2})(?!\d)'
 )
 
 # YYYY/MM/DD or YYYY-MM-DD
 DATE_YMD_PATTERN = re.compile(
-    r'\b(20\d{2})([\/\-\.])(0?[1-9]|1[0-2])\2(0?[1-9]|[12][0-9]|3[01])\b'
+    r'\b(20\d{2})\s*([\/\-\.])\s*(0?[1-9]|1[0-2])\s*\2\s*(0?[1-9]|[12][0-9]|3[01])\b'
 )
 
 # MM/YYYY or MM-YYYY  (month-year only)
-DATE_MY_PATTERN = re.compile(r'(?<!\d)(0?[1-9]|1[0-2])(?:[\/\-\.])(20\d{2})(?!\d)')
+DATE_MY_PATTERN = re.compile(r'(?<!\d)(0?[1-9]|1[0-2])\s*(?:[\/\-\.])\s*(20\d{2})(?!\d)')
 
 # DD MMM YYYY or DD-MMM-YYYY  (e.g. 12 May 2026, 12-Jan-2025)
 DATE_TEXTUAL_DMY_PATTERN = re.compile(

@@ -2,7 +2,20 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { Home, Package, Settings, LogOut, Sparkles, ScanLine, AlertTriangle, Shield, Users, ExternalLink, FileText, ShieldAlert, TrendingUp, FolderKanban } from "lucide-react";
+import {
+  Home,
+  Package,
+  Settings,
+  LogOut,
+  Sparkles,
+  ScanLine,
+  AlertTriangle,
+  Shield,
+  FileText,
+  ShieldAlert,
+  TrendingUp,
+  FolderKanban,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
 

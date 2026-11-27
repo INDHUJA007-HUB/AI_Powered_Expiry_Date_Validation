@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect } from "react";
 import {
   ArrowLeft,
   Shield,
@@ -62,8 +62,8 @@ const getImageUrl = (url: string) => {
   return `http://localhost:8001${url}`;
 };
 
-export default function ReportDetailsPage({ params }: { params: Promise<{ id: string }> }) {
-  const { id } = use(params);
+export default function ReportDetailsPage({ params }: { params: { id: string } }) {
+  const { id } = params;
 
   const [report, setReport] = useState<ProductReport | null>(null);
   const [credibility, setCredibility] = useState<CredibilityResponse | null>(null);

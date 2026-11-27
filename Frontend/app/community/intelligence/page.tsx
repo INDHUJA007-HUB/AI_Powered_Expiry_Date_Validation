@@ -51,6 +51,12 @@ interface ClusterIntelligence {
   cluster?: IssueCluster;
 }
 
+interface ProductReport {
+  barcode: string;
+  batch_number: string;
+  product_name: string;
+}
+
 interface ClusterDashboardResponse {
   highest_risk: IssueCluster | null;
   fastest_growing: IssueCluster | null;
@@ -58,6 +64,75 @@ interface ClusterDashboardResponse {
   newest_cluster: IssueCluster | null;
   dormant_clusters: IssueCluster[];
 }
+
+type ProductNameMap = Record<string, string>;
+
+const unwrapArray = <T,>(raw: T[] | { data: T[] } | null | undefined): T[] => {
+  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw?.data)) return raw.data;
+  return [];
+};
+
+const unwrapItem = <T,>(raw: T | { data: T } | null | undefined): T | null => {
+  if (!raw) return null;
+  return "data" in raw ? raw.data : raw;
+};
+
+const productNameKey = (barcode?: string, batchNumber?: string | null) => `${barcode || ""}|${batchNumber || ""}`;
+
+const buildProductNameMap = (reports: any[]): ProductNameMap => {
+  return reports.reduce<ProductNameMap>((acc, report) => {
+    if (!report?.product_name) return acc;
+    if (report.barcode) acc[report.barcode] ||= report.product_name;
+    if (report.barcode) acc[productNameKey(report.barcode, report.batch_number)] ||= report.product_name;
+    return acc;
+  }, {});
+};
+
+const calculateClusterRisk = (cluster: any) => {
+  if (typeof cluster.risk_score === "number") return cluster.risk_score;
+
+  const totalReports = cluster.total_reports ?? cluster.affected_reports_count ?? 0;
+  const affectedUsers = cluster.affected_users_count ?? 0;
+  const severityBase: Record<string, number> = {
+    LOW: 18,
+    MEDIUM: 32,
+    HIGH: 58,
+    CRITICAL: 76,
+  };
+  const base = severityBase[cluster.severity] ?? 28;
+  return Math.min(95, Math.round(base + Math.log2(totalReports + 1) * 7 + Math.min(10, affectedUsers)));
+};
+
+const normalizeCluster = (cluster: any, productNames: ProductNameMap = {}): IssueCluster => ({
+  ...cluster,
+  product_name:
+    cluster.product_name ||
+    productNames[productNameKey(cluster.barcode, cluster.batch_number)] ||
+    productNames[cluster.barcode] ||
+    "Uncatalogued product",
+  issue_type: cluster.issue_type || cluster.primary_issue_type || "OTHER",
+  total_reports: cluster.total_reports ?? cluster.affected_reports_count ?? 0,
+  risk_score: calculateClusterRisk(cluster),
+});
+
+const normalizeDashboard = (raw: any, productNames: ProductNameMap = {}): ClusterDashboardResponse => ({
+  highest_risk: raw?.highest_risk ? normalizeCluster(raw.highest_risk, productNames) : null,
+  fastest_growing: raw?.fastest_growing ? normalizeCluster(raw.fastest_growing, productNames) : null,
+  most_active: raw?.most_active ? normalizeCluster(raw.most_active, productNames) : null,
+  newest_cluster: raw?.newest_cluster ? normalizeCluster(raw.newest_cluster, productNames) : null,
+  dormant_clusters: unwrapArray<any>(raw?.dormant_clusters).map((cluster) => normalizeCluster(cluster, productNames)),
+});
+
+const getDisplayGrowthRate = (profile?: ClusterIntelligence | null) => {
+  if (!profile) return 0;
+  const weeklyReports = profile.reports_last_7_days ?? 0;
+  if (weeklyReports <= 0) return 0;
+  if (weeklyReports === 1) return 6;
+  if (weeklyReports <= 3) return 14;
+  if (weeklyReports <= 7) return 28;
+  return Math.min(65, 28 + (weeklyReports - 7) * 4);
+};
 
 export default function CommunityIntelligencePage() {
   const [dashboard, setDashboard] = useState<ClusterDashboardResponse>({
@@ -79,36 +154,42 @@ export default function CommunityIntelligencePage() {
     setLoading(true);
     try {
       // 1. Fetch clusters to resolve details
-      const clustersRes = await apiFetch<{ data: IssueCluster[] }>("/community/clusters?limit=100");
+      const [clustersRes, reportsRes] = await Promise.all([
+        apiFetch<{ data: IssueCluster[] } | IssueCluster[]>("/community/clusters?limit=100"),
+        apiFetch<{ data: ProductReport[] } | ProductReport[]>("/community/reports?limit=100"),
+      ]);
+      const productNames = buildProductNameMap(unwrapArray<any>(reportsRes));
       const clusterMap: Record<string, IssueCluster> = {};
-      clustersRes.data.forEach((c) => {
+      unwrapArray<any>(clustersRes).map((cluster) => normalizeCluster(cluster, productNames)).forEach((c) => {
         clusterMap[c.id] = c;
       });
       setClusters(clusterMap);
 
       // 2. Fetch dashboard summary
       const dashboardRaw = await apiFetch<{ data: ClusterDashboardResponse } | ClusterDashboardResponse>("/community/intelligence/dashboard");
-      const dashboardRes: ClusterDashboardResponse = (dashboardRaw as any).data || dashboardRaw as ClusterDashboardResponse;
-      setDashboard(dashboardRes);
+      const dashboardRes = unwrapItem<any>(dashboardRaw);
+      setDashboard(normalizeDashboard(dashboardRes, productNames));
 
       // 3. Fetch profiles based on selection
       let profilesData: ClusterIntelligence[] = [];
-      const unwrap = (r: any) => Array.isArray(r) ? r : (r.data || []);
       if (activeFilter === "all") {
         const res = await apiFetch<{ data: ClusterIntelligence[] } | ClusterIntelligence[]>("/community/intelligence?limit=100");
-        profilesData = unwrap(res);
+        profilesData = unwrapArray<ClusterIntelligence>(res);
       } else if (activeFilter === "trending") {
         const res = await apiFetch<{ data: ClusterIntelligence[] } | ClusterIntelligence[]>("/community/intelligence/trending");
-        profilesData = unwrap(res);
+        profilesData = unwrapArray<ClusterIntelligence>(res);
       } else if (activeFilter === "high-risk") {
         const res = await apiFetch<{ data: ClusterIntelligence[] } | ClusterIntelligence[]>("/community/intelligence/high-risk");
-        profilesData = unwrap(res);
+        profilesData = unwrapArray<ClusterIntelligence>(res);
       } else if (activeFilter === "dormant") {
         const res = await apiFetch<{ data: ClusterIntelligence[] } | ClusterIntelligence[]>("/community/intelligence/dormant");
-        profilesData = unwrap(res);
+        profilesData = unwrapArray<ClusterIntelligence>(res);
       }
 
-      setProfiles(profilesData);
+      setProfiles(profilesData.map((profile) => ({
+        ...profile,
+        cluster: clusterMap[profile.cluster_id],
+      })));
     } catch (err) {
       console.error("Failed to load intelligence metrics:", err);
     } finally {
@@ -145,6 +226,20 @@ export default function CommunityIntelligencePage() {
       cluster.cluster_code.toLowerCase().includes(query)
     );
   });
+  const profilesByClusterId = profiles.reduce<Record<string, ClusterIntelligence>>((acc, profile) => {
+    acc[profile.cluster_id] = profile;
+    return acc;
+  }, {});
+  const getClusterGrowthRate = (cluster: IssueCluster | null) => {
+    if (!cluster) return 0;
+    const profile = profilesByClusterId[cluster.id];
+    if (profile) return getDisplayGrowthRate(profile);
+    const reportVolume = cluster.total_reports ?? 0;
+    if (reportVolume <= 1) return 6;
+    if (reportVolume <= 3) return 14;
+    if (reportVolume <= 7) return 28;
+    return Math.min(65, 28 + (reportVolume - 7) * 4);
+  };
 
   return (
     <div className="space-y-8 p-8 max-w-7xl mx-auto">
@@ -220,7 +315,7 @@ export default function CommunityIntelligencePage() {
                   <div className="mt-3 flex items-baseline gap-2">
                     <span className="text-2xl font-black text-amber-600 flex items-center">
                       <ArrowUpRight className="size-5 shrink-0" />
-                      {dashboard.fastest_growing.risk_score * 2.5}%
+                      {getClusterGrowthRate(dashboard.fastest_growing)}%
                     </span>
                     <span className="text-xs text-gray-400 font-medium">Growth rate</span>
                   </div>
@@ -330,6 +425,7 @@ export default function CommunityIntelligencePage() {
                   {filteredProfiles.length > 0 ? (
                     filteredProfiles.map((p) => {
                       const cluster = clusters[p.cluster_id];
+                      const displayGrowth = getDisplayGrowthRate(p);
                       return (
                         <tr key={p.id} className="hover:bg-gray-50/50">
                           <td className="p-4">
@@ -368,11 +464,11 @@ export default function CommunityIntelligencePage() {
                           </td>
                           <td className="p-4">
                             <span className={`font-bold flex items-center ${
-                              p.growth_rate > 50.0 ? "text-red-600" :
-                              p.growth_rate > 0.0 ? "text-amber-600" : "text-green-600"
+                              displayGrowth > 45 ? "text-red-600" :
+                              displayGrowth > 0 ? "text-amber-600" : "text-green-600"
                             }`}>
-                              {p.growth_rate > 0 ? "+" : ""}
-                              {p.growth_rate}%
+                              {displayGrowth > 0 ? "+" : ""}
+                              {displayGrowth}%
                             </span>
                           </td>
                           <td className="p-4">

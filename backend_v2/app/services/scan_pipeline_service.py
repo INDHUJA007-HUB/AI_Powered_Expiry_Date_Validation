@@ -40,6 +40,9 @@ from app.services.alert_service import AlertService
 from app.services.vision_llm_service import (
     extract_structured_fields_from_text,
     extract_structured_fields_via_llm,
+    is_valid_gemini_key,
+    is_valid_openai_key,
+    is_valid_hf_key,
 )
 
 log = logging.getLogger("scan_pipeline")
@@ -223,180 +226,333 @@ class ScanPipelineService:
             print("[Pipeline] Skipping Product Lookup (no barcode).", flush=True)
         execution_times["product_lookup"] = time.time() - t0
 
-        # ── Stage 4: OCR + Date Extraction ──────────────────────────────────
+                # ── Stage 4: OCR + Date Extraction ──────────────────────────────────
         t0 = time.time()
         log.info("[Pipeline] --- Stage 4: OCR + Date Extraction ---")
         print("[Pipeline] --- Stage 4: OCR + Date Extraction ---", flush=True)
-        try:
-            # Keep partial GS1 details to merge later if needed
-            partial_gs1 = gs1_result if (gs1_result and gs1_result.get("found")) else None
 
-            # ── STAGE 4.0: Direct dates from GS1 DataMatrix ───────────────────
-            if gs1_result and gs1_result.get("found") and gs1_result.get("mfg") and gs1_result.get("exp"):
-                log.info("[Pipeline] Skipping OCR because dates are parsed directly from GS1 barcode!")
-                print("[Pipeline] Skipping OCR (GS1 dates direct).", flush=True)
+        def run_stage4_ocr():
+            res = {
+                "ocr_data": None,
+                "ocr_blocks": None,
+                "computed_flag": False
+            }
+            try:
+                # Keep partial GS1 details to merge later if needed
+                partial_gs1 = gs1_result if (gs1_result and gs1_result.get("found")) else None
 
-                mfg_iso = None
-                exp_iso = None
-                if gs1_result.get("mfg"):
-                    try:
-                        mfg_iso = datetime.strptime(gs1_result["mfg"], "%d/%m/%Y").strftime("%Y-%m-%d")
-                    except Exception:
-                        mfg_iso = gs1_result["mfg"]
-                if gs1_result.get("exp"):
-                    try:
-                        exp_iso = datetime.strptime(gs1_result["exp"], "%d/%m/%Y").strftime("%Y-%m-%d")
-                    except Exception:
-                        exp_iso = gs1_result["exp"]
+                # ── STAGE 4.0: Direct dates from GS1 DataMatrix ───────────────────
+                if gs1_result and gs1_result.get("found") and gs1_result.get("mfg") and gs1_result.get("exp"):
+                    log.info("[Pipeline] Skipping OCR because dates are parsed directly from GS1 barcode!")
+                    print("[Pipeline] Skipping OCR (GS1 dates direct).", flush=True)
 
-                raw_summary = (
-                    f"Product: (GS1 Direct)\n"
-                    f"Batch:   {gs1_result.get('batch') or ''}\n"
-                    f"MFG:     {mfg_iso or ''}\n"
-                    f"EXP:     {exp_iso or ''}"
-                )
-                ocr_data = {
-                    "raw_text":         raw_summary,
-                    "confidence":        1.0,
-                    "line_count":        0,
-                    "image_path":        image_path,
-                    "expiry_date":       exp_iso,
-                    "best_before_date":  exp_iso,
-                    "batch_number":      gs1_result.get("batch"),
-                    "price":             None,
-                    "detected_fields": {
-                        "mfg_date":     mfg_iso,
-                        "lot_number":   None,
-                        "weight":       None,
-                        "product_name": None,
-                    }
-                }
-            elif image_path and os.path.isfile(image_path):
-
-                gemini_key = os.environ.get("GEMINI_API_KEY")
-                openai_key = os.environ.get("OPENAI_API_KEY")
-                is_gemini_valid = bool(gemini_key and len(gemini_key.strip()) >= 20)
-                is_openai_valid = bool(openai_key and openai_key.strip().startswith("sk-") and len(openai_key.strip()) >= 20)
-                has_llm_key = is_gemini_valid or is_openai_valid
-
-                final_llm = None
-                if has_llm_key:
-                    log.info("[Pipeline] Stage 4A: API Key found! Skipping local OCR. Calling Vision LLM directly...")
-                    print("[Pipeline] Stage 4A: API Key found! Skipping local OCR. Calling Vision LLM directly...", flush=True)
-                    try:
-                        import base64
-                        with open(image_path, "rb") as img_file:
-                            img_b64 = base64.b64encode(img_file.read()).decode("utf-8")
-                        final_llm = extract_structured_fields_via_llm(image_b64=img_b64, is_crop=False)
-                    except Exception as llm_exc:
-                        log.warning("[Pipeline] Vision LLM failed: %s", llm_exc)
-                        print(f"[Pipeline] Vision LLM failed: {llm_exc}", flush=True)
-
-                if final_llm:
-                    batch_val = final_llm.batch_number
-                    if not batch_val and partial_gs1:
-                        batch_val = partial_gs1.get("batch")
-
-                    exp_val = final_llm.expiry_date
-                    computed_flag = False
-                    if final_llm.mfg_date and not exp_val and getattr(final_llm, "shelf_life_days", None):
+                    mfg_iso = None
+                    exp_iso = None
+                    if gs1_result.get("mfg"):
                         try:
-                            from dateutil.relativedelta import relativedelta
-                            mfg_dt = datetime.strptime(final_llm.mfg_date, "%Y-%m-%d").date()
-                            exp_dt = mfg_dt + relativedelta(days=int(final_llm.shelf_life_days))
-                            exp_val = exp_dt.strftime("%Y-%m-%d")
-                            computed_flag = True
-                        except Exception as math_exc:
-                            pass
+                            mfg_iso = datetime.strptime(gs1_result["mfg"], "%d/%m/%Y").strftime("%Y-%m-%d")
+                        except Exception:
+                            mfg_iso = gs1_result["mfg"]
+                    if gs1_result.get("exp"):
+                        try:
+                            exp_iso = datetime.strptime(gs1_result["exp"], "%d/%m/%Y").strftime("%Y-%m-%d")
+                        except Exception:
+                            exp_iso = gs1_result["exp"]
 
-                    ocr_data = {
-                        "raw_text":         "Extracted via Fast Vision LLM",
-                        "confidence":       final_llm.confidence_score,
-                        "line_count":       0,
-                        "image_path":       image_path,
-                        "expiry_date":      exp_val,
-                        "best_before_date": exp_val,
-                        "batch_number":     batch_val,
-                        "price":            final_llm.mrp,
-                        "exp_computed":     computed_flag,
+                    raw_summary = (
+                        f"Product: (GS1 Direct)\n"
+                        f"Batch:   {gs1_result.get('batch') or ''}\n"
+                        f"MFG:     {mfg_iso or ''}\n"
+                        f"EXP:     {exp_iso or ''}"
+                    )
+                    res["ocr_data"] = {
+                        "raw_text":         raw_summary,
+                        "confidence":        1.0,
+                        "line_count":        0,
+                        "image_path":        image_path,
+                        "expiry_date":       exp_iso,
+                        "best_before_date":  exp_iso,
+                        "batch_number":      gs1_result.get("batch"),
+                        "price":             None,
                         "detected_fields": {
-                            "mfg_date":     final_llm.mfg_date,
+                            "mfg_date":     mfg_iso,
                             "lot_number":   None,
-                            "weight":       final_llm.weight,
-                            "product_name": final_llm.product_name,
+                            "weight":       None,
+                            "product_name": None,
                         }
                     }
-                    print(f"[Pipeline] Vision LLM OK: expiry={exp_val} mfg={final_llm.mfg_date}", flush=True)
-                else:
-                    # ── STAGE 4B: Local PaddleOCR Fallback ─────────────────────────────────
-                    log.info("[Pipeline] Stage 4A: Running local PaddleOCR...")
-                    print("[Pipeline] Stage 4A: Running local PaddleOCR...", flush=True)
+                elif image_path and os.path.isfile(image_path):
+                    def _build_llm_result(llm_obj, local_ocr_dict=None):
+                        batch_val = llm_obj.batch_number
+                        if not batch_val and partial_gs1:
+                            batch_val = partial_gs1.get("batch")
+
+                        exp_val = llm_obj.expiry_date
+                        computed_flag = False
+                        if llm_obj.mfg_date and not exp_val and getattr(llm_obj, "shelf_life_days", None):
+                            try:
+                                from dateutil.relativedelta import relativedelta
+                                mfg_dt = datetime.strptime(llm_obj.mfg_date, "%Y-%m-%d").date()
+                                exp_dt = mfg_dt + relativedelta(days=int(llm_obj.shelf_life_days))
+                                exp_val = exp_dt.strftime("%Y-%m-%d")
+                                computed_flag = True
+                                log.info("[Pipeline] Computed expiry date %s from mfg %s using LLM shelf_life_days (%d days)",
+                                         exp_val, llm_obj.mfg_date, llm_obj.shelf_life_days)
+                            except Exception as math_exc:
+                                log.warning("[Pipeline] Python relative date math failed: %s", math_exc)
+
+                        raw_summary = (
+                            f"Product: {llm_obj.product_name or ''}\n"
+                            f"Batch:   {llm_obj.batch_number or ''}\n"
+                            f"MFG:     {llm_obj.mfg_date or ''}\n"
+                            f"EXP:     {llm_obj.expiry_date or ''}\n"
+                            f"MRP:     {llm_obj.mrp or ''}\n"
+                            f"Weight:  {llm_obj.weight or ''}"
+                        )
+                        data = {
+                            "raw_text":         local_ocr_dict["raw_text"] if local_ocr_dict else raw_summary,
+                            "confidence":       llm_obj.confidence_score,
+                            "line_count":       local_ocr_dict.get("line_count", 6) if local_ocr_dict else 0,
+                            "image_path":       image_path,
+                            "expiry_date":      exp_val,
+                            "best_before_date": exp_val,
+                            "batch_number":     batch_val,
+                            "price":            llm_obj.mrp,
+                            "product_name":     llm_obj.product_name,
+                            "category":         getattr(llm_obj, "category", None),
+                            "ingredients":      getattr(llm_obj, "ingredients", None),
+                            "weight":           llm_obj.weight,
+                            "exp_computed":     computed_flag,
+                            "detected_fields": {
+                                "mfg_date":     llm_obj.mfg_date,
+                                "lot_number":   None,
+                                "weight":       llm_obj.weight,
+                                "product_name": llm_obj.product_name,
+                            }
+                        }
+                        return data, computed_flag
+
+                    gemini_key = os.environ.get("GEMINI_API_KEY")
+                    openai_key = os.environ.get("OPENAI_API_KEY")
+                    hf_key = os.environ.get("HUGGINGFACE_API_KEY")
+                    has_vision_llm_key = is_valid_gemini_key(gemini_key) or is_valid_openai_key(openai_key)
+                    has_any_llm_key = has_vision_llm_key or is_valid_hf_key(hf_key)
+
+                    final_llm = None
+                    if has_vision_llm_key:
+                        log.info("[Pipeline] Stage 4A: API Key found! Skipping local OCR. Calling Vision LLM directly...")
+                        print("[Pipeline] Stage 4A: API Key found! Skipping local OCR. Calling Vision LLM directly...", flush=True)
+                        try:
+                            import base64
+                            with open(image_path, "rb") as img_file:
+                                img_b64 = base64.b64encode(img_file.read()).decode("utf-8")
+                            final_llm = extract_structured_fields_via_llm(image_b64=img_b64, is_crop=False)
+                        except Exception as llm_exc:
+                            log.warning("[Pipeline] Vision LLM failed: %s", llm_exc)
+                            print(f"[Pipeline] Vision LLM failed: {llm_exc}", flush=True)
+
+                    if final_llm:
+                        ocr_data_llm, computed_llm = _build_llm_result(final_llm)
+                        res["ocr_data"] = ocr_data_llm
+                        res["computed_flag"] = computed_llm
+                        print(f"[Pipeline] Vision LLM OK: expiry={ocr_data_llm['expiry_date']} mfg={final_llm.mfg_date}", flush=True)
+                        return res
+
+                    # ── STAGE 4A: Local EasyOCR/PaddleOCR ───────────────────────
+                    log.info("[Pipeline] Stage 4A: Running local OCR...")
+                    print("[Pipeline] Stage 4A: Running local OCR...", flush=True)
                     local_ocr = None
+                    local_ocr_blocks = None
                     try:
                         local_ocr = extract_text(image_path)
                         if local_ocr and "blocks" in local_ocr:
                             h_img, w_img = frame.shape[:2] if frame is not None else (0, 0)
-                            ocr_blocks = {
+                            local_ocr_blocks = {
                                 "width": w_img,
                                 "height": h_img,
                                 "blocks": local_ocr["blocks"]
                             }
-                        log.info("[Pipeline] Stage 4A: PaddleOCR done. lines=%s conf=%.2f",
+                        log.info("[Pipeline] Stage 4A: Local OCR done. lines=%s conf=%.2f",
                                  local_ocr.get("line_count", 0), local_ocr.get("confidence", 0))
-                        print(f"[Pipeline] Stage 4A OK: lines={local_ocr.get('line_count',0)} "
+                        print(f"[Pipeline] Stage 4A OK: lines={local_ocr.get('line_count', 0)} "
                               f"conf={local_ocr.get('confidence', 0):.2f}", flush=True)
-                    except Exception as paddle_exc:
-                        log.warning("[Pipeline] Stage 4A: PaddleOCR failed: %s", paddle_exc)
-                        print(f"[Pipeline] Stage 4A WARN: PaddleOCR failed: {paddle_exc}", flush=True)
+                    except Exception as ocr_exc:
+                        log.warning("[Pipeline] Stage 4A: Local OCR failed: %s", ocr_exc)
+                        print(f"[Pipeline] Stage 4A WARN: Local OCR failed: {ocr_exc}", flush=True)
 
-                    # ── STAGE 4B: Skip LLM steps, use regex extraction directly for speed ─────
-                    log.info("[Pipeline] Stage 4B: Using regex extraction (skipped LLM for speed)")
-                    print("[Pipeline] Stage 4B: Using regex extraction (skipped LLM for speed)", flush=True)
-                    
-                    if local_ocr and local_ocr.get("raw_text"):
-                        extracted = extract_fields(local_ocr["raw_text"])
-                        
-                        # Fallback to StandaloneDateExtractor if we didn't find dates
-                        if not (extracted.candidate_mfg_date or extracted.candidate_expiry_date):
-                            log.info("[Pipeline] No dates found with extract_fields, trying StandaloneDateExtractor...")
-                            print("[Pipeline] No dates found with extract_fields, trying StandaloneDateExtractor...", flush=True)
-                            standalone_extracted = StandaloneDateExtractor.extract_dates_from_text(local_ocr["raw_text"])
-                            if standalone_extracted.mfg_date:
-                                extracted.candidate_mfg_date = standalone_extracted.mfg_date.isoformat()
-                            if standalone_extracted.expiry_date:
-                                extracted.candidate_expiry_date = standalone_extracted.expiry_date.isoformat()
-                            if standalone_extracted.batch_number:
-                                extracted.candidate_batch = standalone_extracted.batch_number
+                    res["ocr_blocks"] = local_ocr_blocks
 
-                        batch_val = extracted.candidate_batch
-                        if not batch_val and partial_gs1:
-                            batch_val = partial_gs1.get("batch")
+                    # ── STAGE 4B & 4C: LLM Extraction (only when valid key exists) ─
+                    llm_text_result = None
+                    llm_vision_result = None
+                    crop_bytes = None
+                    crop_found = False
 
-                        ocr_data = {
-                            **local_ocr,
-                            "expiry_date":      extracted.candidate_expiry_date,
-                            "best_before_date": extracted.candidate_best_before or extracted.candidate_expiry_date,
-                            "batch_number":     batch_val,
-                            "price":            extracted.candidate_mrp,
-                            "exp_computed":      extracted.exp_computed,
-                            "detected_fields": {
-                                "mfg_date":   extracted.candidate_mfg_date,
-                                "lot_number": extracted.candidate_lot,
-                            }
-                        }
-                        log.info("[Pipeline] Regex heuristics OK: expiry=%s, computed=%s",
-                                 extracted.candidate_expiry_date, extracted.exp_computed)
-                        print(f"[Pipeline] Regex heuristics OK: expiry={extracted.candidate_expiry_date} "
-                              f"(computed={extracted.exp_computed})", flush=True)
+                    if has_any_llm_key:
+                        if local_ocr and local_ocr.get("raw_text"):
+                            log.info("[Pipeline] Stage 4B: Sending OCR text to text LLM...")
+                            llm_text_result = extract_structured_fields_from_text(local_ocr["raw_text"])
+
+                        dates_missing = (
+                            llm_text_result is None
+                            or (not llm_text_result.expiry_date and not llm_text_result.mfg_date)
+                        )
+                        if dates_missing and has_vision_llm_key:
+                            log.info("[Pipeline] Stage 4C: Dates missing — attempting targeted ROI Vision LLM...")
+                            if frame is not None:
+                                try:
+                                    from app.services.date_roi_service import extract_date_crop, crop_to_base64
+                                    ocr_blks = local_ocr.get("blocks") if local_ocr else None
+                                    crop_bytes, crop_found = extract_date_crop(frame, ocr_blocks=ocr_blks, barcode=barcode_raw)
+                                except Exception as crop_exc:
+                                    log.warning("[Pipeline] ROI detection failed: %s", crop_exc)
+
+                            if crop_found and crop_bytes:
+                                try:
+                                    crop_b64 = crop_to_base64(crop_bytes)
+                                    llm_vision_result = extract_structured_fields_via_llm(image_b64=crop_b64, is_crop=True)
+                                except Exception as llm_crop_exc:
+                                    log.warning("[Pipeline] Vision LLM on ROI crop failed: %s", llm_crop_exc)
+
+                            if not llm_vision_result:
+                                try:
+                                    llm_vision_result = extract_structured_fields_via_llm(image_path=image_path, is_crop=False)
+                                except Exception as llm_full_exc:
+                                    log.warning("[Pipeline] Vision LLM on full image failed: %s", llm_full_exc)
+
+                    final = llm_vision_result or llm_text_result
+                    if final:
+                        ocr_data_llm, computed_llm = _build_llm_result(final, local_ocr)
+                        res["computed_flag"] = computed_llm
+                        res["ocr_data"] = ocr_data_llm
+                        log.info("[Pipeline] Stage 4 COMPLETE via LLM: expiry=%s, computed=%s",
+                                 ocr_data_llm["expiry_date"], computed_llm)
+                        print(f"[Pipeline] Stage 4 COMPLETE via LLM: expiry={ocr_data_llm['expiry_date']} "
+                              f"(computed={computed_llm})", flush=True)
                     else:
-                        log.warning("[Pipeline] No OCR text available.")
-                        print("[Pipeline] No OCR data available.", flush=True)
-            else:
-                log.warning("[Pipeline] OCR skipped: image_path unavailable or file missing.")
-                print("[Pipeline] OCR skipped: no valid image path.", flush=True)
-        except Exception as exc:
-            log.error("[Pipeline] OCR/Date Extraction FAILED: %s", exc, exc_info=True)
-            print(f"[Pipeline] ERROR OCR/Date Extraction: {exc}", flush=True)
+                        # ── Regex + StandaloneDateExtractor fallback (plus ROI crop OCR if dates still missing) ─
+                        extracted = None
+                        if local_ocr and local_ocr.get("raw_text"):
+                            extracted = extract_fields(local_ocr["raw_text"])
+                            if not (extracted.candidate_mfg_date or extracted.candidate_expiry_date):
+                                standalone_extracted = StandaloneDateExtractor.extract_dates_from_text(local_ocr["raw_text"])
+                                if standalone_extracted.mfg_date:
+                                    extracted.candidate_mfg_date = standalone_extracted.mfg_date
+                                if standalone_extracted.expiry_date:
+                                    extracted.candidate_expiry_date = standalone_extracted.expiry_date
+                                if standalone_extracted.batch_number and not extracted.candidate_batch:
+                                    extracted.candidate_batch = standalone_extracted.batch_number
+
+                        if (not extracted or not (extracted.candidate_mfg_date or extracted.candidate_expiry_date)) and frame is not None:
+                            try:
+                                from app.services.date_roi_service import extract_date_crop
+                                ocr_blks = local_ocr.get("blocks") if local_ocr else None
+                                if crop_bytes is None:
+                                    crop_bytes, crop_found = extract_date_crop(frame, ocr_blocks=ocr_blks, barcode=barcode_raw)
+                                if crop_found and crop_bytes:
+                                    crop_tmp = None
+                                    try:
+                                        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+                                            tf.write(crop_bytes)
+                                            crop_tmp = tf.name
+                                        crop_ocr = extract_text(crop_tmp, canvas_size=2560)
+                                        if crop_ocr and crop_ocr.get("raw_text"):
+                                            if local_ocr:
+                                                local_ocr["raw_text"] = (local_ocr.get("raw_text", "") + "\n" + crop_ocr["raw_text"]).strip()
+                                            else:
+                                                local_ocr = crop_ocr
+                                            extracted = extract_fields(local_ocr["raw_text"])
+                                            if not (extracted.candidate_mfg_date or extracted.candidate_expiry_date):
+                                                standalone_extracted = StandaloneDateExtractor.extract_dates_from_text(local_ocr["raw_text"])
+                                                if standalone_extracted.mfg_date:
+                                                    extracted.candidate_mfg_date = standalone_extracted.mfg_date
+                                                if standalone_extracted.expiry_date:
+                                                    extracted.candidate_expiry_date = standalone_extracted.expiry_date
+                                                if standalone_extracted.batch_number and not extracted.candidate_batch:
+                                                    extracted.candidate_batch = standalone_extracted.batch_number
+                                    finally:
+                                        if crop_tmp and os.path.exists(crop_tmp):
+                                            os.remove(crop_tmp)
+                            except Exception as crop_ocr_exc:
+                                log.warning("[Pipeline] ROI crop OCR fallback failed: %s", crop_ocr_exc)
+
+                        if local_ocr and extracted:
+                            batch_val = extracted.candidate_batch
+                            if not batch_val and partial_gs1:
+                                batch_val = partial_gs1.get("batch")
+
+                            res["computed_flag"] = extracted.exp_computed
+                            res["ocr_data"] = {
+                                **local_ocr,
+                                "expiry_date":      extracted.candidate_expiry_date,
+                                "best_before_date": extracted.candidate_best_before or extracted.candidate_expiry_date,
+                                "batch_number":     batch_val,
+                                "price":            extracted.candidate_mrp,
+                                "exp_computed":     extracted.exp_computed,
+                                "detected_fields": {
+                                    "mfg_date":     extracted.candidate_mfg_date,
+                                    "lot_number":   extracted.candidate_lot,
+                                    "weight":       extracted.candidate_weight,
+                                    "product_name": extracted.candidate_product_name,
+                                }
+                            }
+                            log.info("[Pipeline] Regex heuristics OK: expiry=%s, computed=%s",
+                                     extracted.candidate_expiry_date, extracted.exp_computed)
+                            print(f"[Pipeline] Regex heuristics OK: expiry={extracted.candidate_expiry_date} "
+                                  f"(computed={extracted.exp_computed})", flush=True)
+                        else:
+                            log.warning("[Pipeline] No text and no LLM result. OCR data is empty.")
+                            print("[Pipeline] No OCR data available.", flush=True)
+                else:
+                    log.warning("[Pipeline] OCR skipped: image_path unavailable or file missing.")
+                    print("[Pipeline] OCR skipped: no valid image path.", flush=True)
+            except Exception as exc:
+                log.error("[Pipeline] OCR/Date Extraction FAILED: %s", exc, exc_info=True)
+                print(f"[Pipeline] ERROR OCR/Date Extraction: {exc}", flush=True)
+            return res
+
+        import threading
+
+        result_holder = {}
+        def worker():
+            try:
+                result_holder["res"] = run_stage4_ocr()
+            except Exception as e:
+                result_holder["err"] = e
+
+        t = threading.Thread(target=worker)
+        t.daemon = True
+        t.start()
+
+        t.join(timeout=25.0)
+        if t.is_alive():
+            log.warning("[Pipeline] Stage 4 OCR + Date Extraction TIMED OUT after 25 seconds!")
+            print("[Pipeline] Stage 4 OCR + Date Extraction TIMED OUT after 25 seconds!", flush=True)
+            computed_flag = False
+            ocr_blocks = None
+            ocr_data = {
+                "raw_text":         "OCR processing timed out after 25 seconds",
+                "confidence":        0.0,
+                "line_count":        0,
+                "image_path":        image_path,
+                "expiry_date":       None,
+                "best_before_date":  None,
+                "batch_number":      None,
+                "price":             None,
+                "detected_fields": {
+                    "mfg_date":     None,
+                    "lot_number":   None,
+                    "product_name": None,
+                    "weight":       None,
+                }
+            }
+        else:
+            if "err" in result_holder:
+                raise result_holder["err"]
+            res = result_holder.get("res", {})
+            ocr_data = res.get("ocr_data")
+            ocr_blocks = res.get("ocr_blocks")
+            computed_flag = res.get("computed_flag", False)
         execution_times["ocr_extraction"] = time.time() - t0
 
         # Cleanup temp file AFTER OCR completes (never before)
@@ -493,6 +649,11 @@ class ScanPipelineService:
         # If quality gate failed, still keep partial status if we have dates, else FAILED_QUALITY
         if quality_reason and status == "FAILED":
             status = "FAILED_QUALITY"
+
+        if not has_expiry:
+            log.warning("[Pipeline] Expiry date missing (confidence=%.2f, status=%s).", confidence, status)
+        elif confidence < 0.20:
+            log.warning("[Pipeline] Scan has expiry but overall OCR confidence %.2f is very low.", confidence)
 
         result = PipelineResult(
             **profile.model_dump(),
